@@ -1,6 +1,6 @@
 {
   "name": "ruflo",
-  "version": "3.7.0-alpha.3",
+  "version": "3.7.0-alpha.11",
   "description": "Ruflo - Enterprise AI agent orchestration platform. Deploy 60+ specialized agents in coordinated swarms with self-learning, fault-tolerant consensus, vector memory, and MCP integration",
   "main": "bin/ruflo.js",
   "type": "module",
@@ -24,6 +24,7 @@
     "LICENSE"
   ],
   "scripts": {
+    "prepublishOnly": "cp ../README.md ./README.md",
     "dev": "node src/mcp-bridge/index.js",
     "dev:bridge": "node --watch src/mcp-bridge/index.js",
     "dev:test": "node src/mcp-bridge/test-harness.js",
@@ -39,7 +40,7 @@
     "package:rvf": "bash src/scripts/package-rvf.sh"
   },
   "dependencies": {
-    "@claude-flow/cli": "^3.7.0-alpha.1"
+    "@claude-flow/cli": "^3.7.0-alpha.11"
   },
   "overrides": {
     "@ruvector/rvf-wasm": "0.1.5",

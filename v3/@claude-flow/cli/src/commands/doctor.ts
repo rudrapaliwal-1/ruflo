@@ -73,36 +73,60 @@ async function checkNpmVersion(): Promise<HealthCheck> {
 
 // Check config file
 async function checkConfigFile(): Promise<HealthCheck> {
-  // JSON configs (parse-validated)
+  // JSON configs (parse-validated). The first three are LEGACY shapes from
+  // pre-v3 init flows; v3 init writes only `.claude-flow/config.yaml`.
   const jsonPaths = [
     '.claude-flow/config.json',
     'claude-flow.config.json',
     '.claude-flow.json'
   ];
-
-  for (const configPath of jsonPaths) {
-    if (existsSync(configPath)) {
-      try {
-        const content = readFileSync(configPath, 'utf8');
-        JSON.parse(content);
-        return { name: 'Config File', status: 'pass', message: `Found: ${configPath}` };
-      } catch (e) {
-        return { name: 'Config File', status: 'fail', message: `Invalid JSON: ${configPath}`, fix: 'Fix JSON syntax in config file' };
-      }
-    }
-  }
-
-  // YAML configs (existence-checked only — no heavy yaml parser dependency)
+  // YAML configs (existence-checked only — no heavy yaml parser dependency).
   const yamlPaths = [
     '.claude-flow/config.yaml',
     '.claude-flow/config.yml',
     'claude-flow.config.yaml'
   ];
 
-  for (const configPath of yamlPaths) {
-    if (existsSync(configPath)) {
-      return { name: 'Config File', status: 'pass', message: `Found: ${configPath}` };
+  // #1798 — collect ALL configs that exist instead of returning at the first
+  // hit. The previous early-return masked silent collisions: if both a v2
+  // JSON and a v3 YAML existed, doctor reported only the JSON while the
+  // daemon was actually reading from the YAML. Surfacing both lets the user
+  // see and resolve the disagreement.
+  const foundJson: string[] = [];
+  const invalidJson: string[] = [];
+  for (const configPath of jsonPaths) {
+    if (!existsSync(configPath)) continue;
+    try {
+      JSON.parse(readFileSync(configPath, 'utf8'));
+      foundJson.push(configPath);
+    } catch {
+      invalidJson.push(configPath);
     }
+  }
+  const foundYaml = yamlPaths.filter(p => existsSync(p));
+
+  // Hard failures first: malformed JSON wins.
+  if (invalidJson.length > 0) {
+    return { name: 'Config File', status: 'fail', message: `Invalid JSON: ${invalidJson.join(', ')}`, fix: 'Fix JSON syntax in config file' };
+  }
+
+  // #1798 — collision: legacy JSON + new YAML both present. Subsystems can
+  // disagree on which to read; surface this as a warn with the recommended
+  // resolution (keep the YAML, archive the JSON).
+  if (foundJson.length > 0 && foundYaml.length > 0) {
+    return {
+      name: 'Config File',
+      status: 'warn',
+      message: `Config collision: legacy ${foundJson.join(', ')} + ${foundYaml.join(', ')} — subsystems may disagree silently`,
+      fix: `Archive the legacy JSON (mv ${foundJson[0]} ${foundJson[0]}.bak) and keep ${foundYaml[0]} as the canonical config`,
+    };
+  }
+
+  if (foundYaml.length > 0) {
+    return { name: 'Config File', status: 'pass', message: `Found: ${foundYaml[0]}` };
+  }
+  if (foundJson.length > 0) {
+    return { name: 'Config File', status: 'pass', message: `Found: ${foundJson[0]}` };
   }
 
   return { name: 'Config File', status: 'warn', message: 'No config file (using defaults)', fix: 'claude-flow config init' };
@@ -186,12 +210,63 @@ async function checkGit(): Promise<HealthCheck> {
 }
 
 // Check if in git repo (async with proper env inheritance)
+//
+// #1791.7 — `git rev-parse` was reported as failing on hosts where `.git`
+// clearly exists in cwd (linux-arm64 daemon contexts). Treat the git binary
+// as authoritative when it succeeds, but fall back to a `.git` walk-up so a
+// present repository is recognized even when the git invocation fails for
+// environment reasons (PATH, broken global config, EBADCWD, etc.).
 async function checkGitRepo(): Promise<HealthCheck> {
   try {
-    await runCommand('git rev-parse --git-dir');
+    await runCommand('git rev-parse --is-inside-work-tree');
     return { name: 'Git Repository', status: 'pass', message: 'In a git repository' };
   } catch {
+    // Walk parents of cwd for a .git directory before reporting "not a repo"
+    let dir = process.cwd();
+    while (true) {
+      if (existsSync(join(dir, '.git'))) {
+        return {
+          name: 'Git Repository',
+          status: 'warn',
+          message: `Repo detected on disk (${join(dir, '.git')}) but \`git rev-parse\` failed — check git installation and PATH`,
+          fix: 'Verify git is on PATH (try `git --version`) and that the working tree is not corrupted',
+        };
+      }
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
     return { name: 'Git Repository', status: 'warn', message: 'Not a git repository', fix: 'git init' };
+  }
+}
+
+// Check AIDefence package availability (#1807)
+//
+// `aidefence_*` MCP tools (scan, analyze, has_pii, stats, learn) require
+// `@claude-flow/aidefence` to be installed and loadable. The package is an
+// optional dependency — present in some installs (project-local) but
+// missing in others (npm-global of `claude-flow`). Without it, every
+// aidefence MCP call fails at runtime with "Cannot find module".
+//
+// Surface that state in `doctor` so operators know BEFORE they rely on
+// AI-defence scanning. The probe is the same dynamic `import()` the MCP
+// tool's handler uses, so a `pass` here means the actual tools will work.
+async function checkAIDefence(): Promise<HealthCheck> {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    await import('@claude-flow/aidefence');
+    return {
+      name: 'AIDefence',
+      status: 'pass',
+      message: '@claude-flow/aidefence loadable — aidefence_* MCP tools functional',
+    };
+  } catch {
+    return {
+      name: 'AIDefence',
+      status: 'warn',
+      message: '@claude-flow/aidefence not loadable — aidefence_* MCP tools will fail (optional package)',
+      fix: 'npm install --save @claude-flow/aidefence  (in your project), or run `claude-flow mcp start` from a directory that has it installed',
+    };
   }
 }
 
@@ -546,7 +621,10 @@ export const doctorCommand: Command = {
     {
       name: 'fix',
       short: 'f',
-      description: 'Show fix commands for issues',
+      // #1791.5 — flag name was misleading: it does NOT auto-apply fixes,
+      // it only prints the suggested commands so the user can run them
+      // themselves. Make that explicit in the help output.
+      description: 'Print suggested fix commands (does not auto-apply — copy/paste them yourself)',
       type: 'boolean',
       default: false
     },
@@ -573,7 +651,7 @@ export const doctorCommand: Command = {
   ],
   examples: [
     { command: 'claude-flow doctor', description: 'Run full health check' },
-    { command: 'claude-flow doctor --fix', description: 'Show fixes for issues' },
+    { command: 'claude-flow doctor --fix', description: 'Print suggested fix commands (does not auto-apply)' },
     { command: 'claude-flow doctor --install', description: 'Auto-install missing dependencies' },
     { command: 'claude-flow doctor -c version', description: 'Check for stale npx cache' },
     { command: 'claude-flow doctor -c claude', description: 'Check Claude Code CLI only' }
@@ -602,6 +680,7 @@ export const doctorCommand: Command = {
       checkMemoryDatabase,
       checkApiKeys,
       checkMcpServers,
+      checkAIDefence, // #1807
       checkDiskSpace,
       checkBuildTools,
       checkAgenticFlow,
@@ -620,6 +699,7 @@ export const doctorCommand: Command = {
       'api': checkApiKeys,
       'git': checkGit,
       'mcp': checkMcpServers,
+      'aidefence': checkAIDefence, // #1807
       'disk': checkDiskSpace,
       'typescript': checkBuildTools,
       'agentic-flow': checkAgenticFlow,
@@ -707,17 +787,18 @@ export const doctorCommand: Command = {
 
     output.writeln(`Summary: ${summaryParts.join(', ')}`);
 
-    // Show fixes
+    // Show fixes — #1791.5: header makes it explicit these are commands you
+    // run yourself, not actions doctor took.
     if (showFix && fixes.length > 0) {
       output.writeln();
-      output.writeln(output.bold('Suggested Fixes:'));
+      output.writeln(output.bold('Suggested commands (run them yourself):'));
       output.writeln();
       for (const fix of fixes) {
         output.writeln(output.dim(`  ${fix}`));
       }
     } else if (fixes.length > 0 && !showFix) {
       output.writeln();
-      output.writeln(output.dim(`Run with --fix to see ${fixes.length} suggested fix${fixes.length > 1 ? 'es' : ''}`));
+      output.writeln(output.dim(`Run with --fix to see ${fixes.length} suggested command${fixes.length > 1 ? 's' : ''} (does not auto-apply)`));
     }
 
     // Overall result
